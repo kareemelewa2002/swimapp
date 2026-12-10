@@ -13,19 +13,14 @@ except ImportError:
     _LIBROSA_AVAILABLE = False
 
 
-def detect_starting_beep(video_path, search_window_s=12.0):
+def detect_starting_beep(video_path, search_window_s=12.0,
+                         cal_window_s=8.0, max_beep_time_s=10.0):
     """
     Detect the starting beep in the video's audio track.
 
-    Strategy:
-    - Load the first `search_window_s` seconds of audio.
-    - Compute per-frame energy in the 800–4000 Hz band (where electronic
-      start beeps and starter pistols live).
-    - Find the first frame whose band energy exceeds a dynamic threshold
-      (mean + 3 × std of the whole window), which is where the beep is.
-
-    Returns (beep_timestamp_s, confidence_ratio) or (None, 0.0) on failure.
-    confidence_ratio is peak_energy / mean_energy — higher = sharper spike.
+    cal_window_s:   only use this prefix to compute noise-floor stats (avoids
+                    loud swim/wall sounds skewing the threshold).
+    max_beep_time_s: ignore any peaks after this — late wall/crowd noise.
     """
     if not _LIBROSA_AVAILABLE:
         print("  [BEEP] librosa not available — skipping audio detection.")
@@ -54,16 +49,18 @@ def detect_starting_beep(video_path, search_window_s=12.0):
         print("  [BEEP] Audio track appears silent.")
         return None, 0.0
 
-    # Dynamic threshold: mean + 3 × std catches a sharp beep over ambient noise
-    mean_e = float(np.mean(band_energy))
-    std_e  = float(np.std(band_energy))
+    # Dynamic threshold from quiet prefix only (pre-race ambient noise)
+    cal_mask  = times <= cal_window_s
+    cal_energy = band_energy[cal_mask] if cal_mask.any() else band_energy
+    mean_e = float(np.mean(cal_energy))
+    std_e  = float(np.std(cal_energy))
     threshold = mean_e + 3.0 * std_e
 
-    above = np.where(band_energy > threshold)[0]
+    time_mask = times <= max_beep_time_s
+    above = np.where((band_energy > threshold) & time_mask)[0]
     if len(above) == 0:
-        # Fall back to a softer threshold (mean + 2 × std)
         threshold = mean_e + 2.0 * std_e
-        above = np.where(band_energy > threshold)[0]
+        above = np.where((band_energy > threshold) & time_mask)[0]
 
     if len(above) == 0:
         print("  [BEEP] No distinct beep found in the audio.")
@@ -138,6 +135,54 @@ DEFAULT_CONFIG = {
     # threshold = rolling_median(last N frames) × relative_multiplier
     'splash_rolling_window':     45,   # frames for the rolling median baseline
     'splash_relative_multiplier': 2.0, # spike must be this many × rolling median
+
+    # Motion axis for start/finish velocity: 'x' (side pan) or 'combined' (front view)
+    'motion_axis': 'x',
+    # Set >= 1.0 to disable person-lock filtering
+    'person_lock_enabled': True,
+}
+
+# Per-race presets — input video, output naming, and tuned thresholds
+RACE_PROFILES = {
+    '100_free': {
+        'input_video':  'my_race.mp4',
+        'output_base':  'analyzed_race_output',
+        'retry_configs': [
+            {'min_race_duration': 44.0, 'finish_velocity_threshold': 0.015, 'finish_still_min_frames': 8},
+            {'min_race_duration': 40.0, 'finish_velocity_threshold': 0.020, 'finish_still_min_frames': 8},
+            {'min_race_duration': 38.0, 'finish_velocity_threshold': 0.025, 'finish_still_min_frames': 6},
+            {'min_race_duration': 35.0, 'finish_velocity_threshold': 0.035, 'finish_still_min_frames': 5},
+        ],
+        'config': {
+            'motion_axis': 'x',
+            'person_lock_enabled': True,
+            'person_lock_max_jump': 0.20,
+        },
+    },
+    '25_free': {
+        'input_video':  'my25mrace.mp4',
+        'output_base':  'analyzed_25m_output',
+        'retry_configs': [
+            {'min_race_duration': 10.0, 'finish_velocity_threshold': 0.010, 'finish_still_min_frames': 6},
+            {'min_race_duration': 9.5,  'finish_velocity_threshold': 0.012, 'finish_still_min_frames': 5},
+            {'min_race_duration': 9.0,  'finish_velocity_threshold': 0.015, 'finish_still_min_frames': 5},
+            {'min_race_duration': 8.5,  'finish_velocity_threshold': 0.018, 'finish_still_min_frames': 4},
+        ],
+        'config': {
+            'motion_axis': 'combined',
+            'person_lock_enabled': False,
+            'splash_enabled': False,         # front view — wrists are enough
+            'stroke_mode': 'individual',     # each arm entry = 1 stroke
+            'recovery_offset': 0.03,
+            'entry_offset': 0.05,
+            'min_cycle_time': 0.28,          # per-arm min gap (sprint turnover)
+            'breakout_after_beep_s': 2.2,    # count strokes only after surface breakout
+            'movement_beep_margin_s': 0.15,
+            'beep_search_window_s': 10.0,
+            'beep_cal_window_s': 6.0,
+            'beep_max_time_s': 9.0,
+        },
+    },
 }
 
 
@@ -155,7 +200,10 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
     # Run before the video loop (audio is independent of pose estimation).
     print("  Scanning audio track for starting beep…")
     beep_time, beep_confidence = detect_starting_beep(
-        input_video_path, search_window_s=cfg.get('beep_search_window_s', 12.0)
+        input_video_path,
+        search_window_s=cfg.get('beep_search_window_s', 12.0),
+        cal_window_s=cfg.get('beep_cal_window_s', 8.0),
+        max_beep_time_s=cfg.get('beep_max_time_s', 10.0),
     )
 
     mp_pose = mp.solutions.pose
@@ -190,6 +238,7 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
     is_dq               = False       # True if reaction_time < FINA minimum (0.10 s)
 
     prev_shoulder_x  = None
+    prev_shoulder_y  = None
     baseline_vels    = []
     start_threshold  = cfg['start_threshold_floor']   # refined once baseline is ready
 
@@ -202,10 +251,15 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
 
     # ── STROKE DETECTION ───────────────────────────────────────────────────
     arm_cycle_count      = 0
+    stroke_count         = 0
     arm_cycle_timestamps = []
     stroke_timestamps    = []
     current_stroke_rate  = 0.0
     is_recovering        = False
+    breakout_time        = None
+    last_lw_stroke_ts    = 0.0
+    last_rw_stroke_ts    = 0.0
+    individual_mode      = cfg.get('stroke_mode') == 'individual'
 
     # Per-wrist smoothing histories and recovery latches
     lw_y_history   = []
@@ -242,20 +296,25 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
             rw = lm[mp_pose.PoseLandmark.RIGHT_WRIST.value]
 
             # ── PERSON LOCK ────────────────────────────────────────────────
-            # If shoulders teleport more than person_lock_max_jump in one frame,
-            # MediaPipe switched to a bystander — skip this frame entirely and
-            # do NOT draw landmarks so the user sees only their own skeleton.
             new_shoulder_x = (ls.x + rs.x) / 2.0
-            if prev_shoulder_x is not None:
+            new_shoulder_y = (ls.y + rs.y) / 2.0
+            if cfg.get('person_lock_enabled', True) and prev_shoulder_x is not None:
                 jump = abs(new_shoulder_x - prev_shoulder_x)
                 if jump > cfg['person_lock_max_jump']:
                     prev_gray = curr_gray
-                    continue   # discard this detection; keep prev_shoulder_x unchanged
-            # ──────────────────────────────────────────────────────────────
+                    continue
 
-            avg_shoulder_x = (ls.x + rs.x) / 2.0
-            avg_shoulder_y = (ls.y + rs.y) / 2.0
-            x_vel = abs(avg_shoulder_x - prev_shoulder_x) if prev_shoulder_x is not None else 0.0
+            avg_shoulder_x = new_shoulder_x
+            avg_shoulder_y = new_shoulder_y
+            if prev_shoulder_x is not None and prev_shoulder_y is not None:
+                dx = abs(avg_shoulder_x - prev_shoulder_x)
+                dy = abs(avg_shoulder_y - prev_shoulder_y)
+                if cfg.get('motion_axis') == 'combined':
+                    x_vel = float(np.hypot(dx, dy))
+                else:
+                    x_vel = dx
+            else:
+                x_vel = 0.0
 
             # ── STEP 1: ADAPTIVE START ─────────────────────────────────────
             if first_movement_time is None:
@@ -272,30 +331,36 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
                         )
                         detection_status = f"Baseline ready (thresh={start_threshold:.4f})"
 
-                # Phase B — detect first motion on the block
+                # Phase B — detect first motion on the block (must be near beep if known)
+                earliest_move = None
+                if beep_time is not None:
+                    earliest_move = beep_time - cfg.get('movement_beep_margin_s', 0.15)
                 if prev_shoulder_x is not None and x_vel > start_threshold:
-                    first_movement_time = ts
-                    # If beep was not found in audio, fall back to motion as start
-                    if race_start_time is None:
-                        race_start_time = first_movement_time
-                    # Calculate reaction time and FINA false-start check
-                    if beep_time is not None:
-                        reaction_time = round(first_movement_time - beep_time, 3)
-                        fina_min = cfg.get('fina_min_reaction_s', 0.10)
-                        # FINA: DQ if reaction < 0.10 s (includes any negative reaction)
-                        if reaction_time < fina_min:
-                            is_dq = True
-                    detection_status = (
-                        f"START @ {race_start_time:.2f}s"
-                        + (f"  RT={reaction_time:.3f}s" if reaction_time is not None else "")
-                        + ("  ⚠ DQ" if is_dq else "")
-                    )
-                    print(f"  [AUTO-DETECT] First MOVEMENT @ {first_movement_time:.2f}s  "
-                          f"(ΔX={x_vel:.4f}, thresh={start_threshold:.4f})")
-                    if beep_time is not None:
-                        dq_note = "  *** FINA FALSE START (DQ) ***" if is_dq else ""
-                        print(f"  [REACTION TIME] {reaction_time:.3f}s  "
-                              f"(FINA min={fina_min:.2f}s){dq_note}")
+                    if earliest_move is not None and ts < earliest_move:
+                        pass   # pre-beep setup motion — ignore
+                    else:
+                        first_movement_time = ts
+                        # If beep was not found in audio, fall back to motion as start
+                        if race_start_time is None:
+                            race_start_time = first_movement_time
+                        # Calculate reaction time and FINA false-start check
+                        if beep_time is not None:
+                            reaction_time = round(first_movement_time - beep_time, 3)
+                            fina_min = cfg.get('fina_min_reaction_s', 0.10)
+                            # FINA: DQ if reaction < 0.10 s (includes any negative reaction)
+                            if reaction_time < fina_min:
+                                is_dq = True
+                        detection_status = (
+                            f"START @ {race_start_time:.2f}s"
+                            + (f"  RT={reaction_time:.3f}s" if reaction_time is not None else "")
+                            + ("  ⚠ DQ" if is_dq else "")
+                        )
+                        print(f"  [AUTO-DETECT] First MOVEMENT @ {first_movement_time:.2f}s  "
+                              f"(ΔX={x_vel:.4f}, thresh={start_threshold:.4f})")
+                        if beep_time is not None:
+                            dq_note = "  *** FINA FALSE START (DQ) ***" if is_dq else ""
+                            print(f"  [REACTION TIME] {reaction_time:.3f}s  "
+                                  f"(FINA min={fina_min:.2f}s){dq_note}")
 
             # ── STEP 2: SHARP-STOP FINISH ──────────────────────────────────
             if race_start_time is not None and race_finish_time is None and first_movement_time is not None:
@@ -314,14 +379,22 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
                         finish_still_start  = None
 
             prev_shoulder_x = avg_shoulder_x
+            prev_shoulder_y = avg_shoulder_y
 
-            # ── STEP 3: SINGLE-ARM CYCLE STROKE DETECTION ─────────────────
-            # Strokes are only counted after the swimmer is actually in the water,
-            # i.e. after first body movement (not just the beep).
+            # ── STEP 3: STROKE DETECTION ────────────────────────────────────
+            # Lock breakout once we pass beep + breakout delay (surface swimming).
+            breakout_delay = cfg.get('breakout_after_beep_s')  # None → count from first movement
+            if breakout_time is None and beep_time is not None and breakout_delay is not None:
+                bt = beep_time + breakout_delay
+                if ts >= bt:
+                    breakout_time = bt
+                    print(f"  [BREAKOUT] Stroke counting starts @ {breakout_time:.2f}s")
+
+            stroke_start = breakout_time if breakout_time is not None else first_movement_time
             race_is_live = (
-                first_movement_time is not None
+                stroke_start is not None
                 and race_finish_time is None
-                and ts > first_movement_time
+                and ts >= stroke_start
             )
 
             if race_is_live:
@@ -339,7 +412,13 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
                     lw_recovering = True
                 elif slw > entry_thresh and lw_recovering:
                     lw_recovering = False
-                    cycle_fired   = True
+                    if individual_mode:
+                        if (ts - last_lw_stroke_ts) >= cfg['min_cycle_time']:
+                            stroke_count += 1
+                            stroke_timestamps.append(ts)
+                            last_lw_stroke_ts = ts
+                    else:
+                        cycle_fired = True
 
                 # ── RIGHT WRIST ─────────────────────────────────────────────
                 rw_y_history.append(rw.y)
@@ -351,29 +430,34 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
                     rw_recovering = True
                 elif srw > entry_thresh and rw_recovering:
                     rw_recovering = False
-                    cycle_fired   = True
+                    if individual_mode:
+                        if (ts - last_rw_stroke_ts) >= cfg['min_cycle_time']:
+                            stroke_count += 1
+                            stroke_timestamps.append(ts)
+                            last_rw_stroke_ts = ts
+                    else:
+                        cycle_fired = True
 
-                # ── DEDUPLICATE & COUNT ─────────────────────────────────────
-                # Accept the first trigger in any min_cycle_time window.
-                if cycle_fired:
+                # Legacy 100 m: deduplicated arm cycles
+                if not individual_mode and cycle_fired:
                     last_ts = arm_cycle_timestamps[-1] if arm_cycle_timestamps else 0.0
                     if (ts - last_ts) >= cfg['min_cycle_time']:
                         arm_cycle_count += 1
                         arm_cycle_timestamps.append(ts)
                         stroke_timestamps.append(ts)
 
-                        # Median of last 3 gaps → stable, outlier-resistant SPM
-                        if len(arm_cycle_timestamps) >= 2:
-                            gaps = [
-                                arm_cycle_timestamps[i] - arm_cycle_timestamps[i - 1]
-                                for i in range(
-                                    max(1, len(arm_cycle_timestamps) - 3),
-                                    len(arm_cycle_timestamps)
-                                )
-                            ]
-                            median_gap = sorted(gaps)[len(gaps) // 2]
-                            if cfg['min_cycle_time'] <= median_gap <= cfg['max_cycle_time']:
-                                current_stroke_rate = (1.0 / median_gap) * 60.0 * 2.0
+                ts_list = stroke_timestamps if individual_mode else arm_cycle_timestamps
+                if len(ts_list) >= 2:
+                    gaps = [
+                        ts_list[i] - ts_list[i - 1]
+                        for i in range(max(1, len(ts_list) - 3), len(ts_list))
+                    ]
+                    median_gap = sorted(gaps)[len(gaps) // 2]
+                    if cfg['min_cycle_time'] <= median_gap <= cfg['max_cycle_time']:
+                        if individual_mode:
+                            current_stroke_rate = (1.0 / median_gap) * 60.0
+                        else:
+                            current_stroke_rate = (1.0 / median_gap) * 60.0 * 2.0
 
             # ── STEP 4: SPLASH FRAME-DIFF DETECTOR ────────────────────────
             if cfg['splash_enabled']:
@@ -474,10 +558,14 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
         cv2.rectangle(frame, (10, 10), (580, overlay_h), (0, 0, 0), -1)
         cv2.putText(frame, detection_status, (20, 45),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 200, 0), 2)
+        stroke_label = (
+            f"Strokes       : {stroke_count}  (post-breakout)"
+            if individual_mode else
+            f"Arm Cycles   : {arm_cycle_count}  (~{arm_cycle_count * 2} total strokes)"
+        )
         cv2.putText(frame, f"Signal       : BOTH WRISTS (dedup {cfg['min_cycle_time']}s)", (20, 85),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (200, 200, 255), 2)
-        cv2.putText(frame, f"Arm Cycles   : {arm_cycle_count}  "
-                            f"(~{arm_cycle_count * 2} total strokes)", (20, 125),
+        cv2.putText(frame, stroke_label, (20, 125),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
         cv2.putText(frame, f"Tempo        : {current_stroke_rate:.1f} SPM", (20, 165),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
@@ -496,10 +584,34 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
     finish_ref    = race_finish_time if race_finish_time else (stroke_timestamps[-1] if stroke_timestamps else None)
     clock_origin  = race_start_time  # beep if detected, else first movement
     race_duration = (finish_ref - clock_origin) if (finish_ref and clock_origin) else 0.0
-    avg_tempo     = (arm_cycle_count / race_duration) * 60 * 2 if (arm_cycle_count > 0 and race_duration > 0) else 0.0
+    total_strokes = stroke_count if individual_mode else arm_cycle_count * 2
+    swim_duration = (
+        (race_finish_time - breakout_time)
+        if (race_finish_time and breakout_time)
+        else race_duration
+    )
+    if individual_mode and stroke_count > 0 and swim_duration > 0:
+        avg_tempo = (stroke_count / swim_duration) * 60
+    elif arm_cycle_count > 0 and race_duration > 0:
+        avg_tempo = (arm_cycle_count / race_duration) * 60 * 2
+    else:
+        avg_tempo = 0.0
 
-    if arm_cycle_count > 0 and clock_origin is not None:
+    has_results = (stroke_count > 0 if individual_mode else arm_cycle_count > 0) and clock_origin
+
+    if has_results:
         fina_min = cfg.get('fina_min_reaction_s', 0.10)
+        stroke_rows = (
+            ["Breakout (s)", "Strokes (post-breakout)", "Stroke Tempo (SPM)"]
+            if individual_mode else
+            ["Arm Cycles Detected", "Estimated Total Strokes", "Average Tempo (SPM)"]
+        )
+        stroke_vals = (
+            [round(breakout_time, 2) if breakout_time else "N/A",
+             stroke_count, round(avg_tempo, 1)]
+            if individual_mode else
+            [arm_cycle_count, arm_cycle_count * 2, round(avg_tempo, 1)]
+        )
         metrics = [
             "Beep Onset (s)",
             "First Movement (s)",
@@ -509,9 +621,7 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
             "Race Start Clock (s)",
             "Race Finish (s)",
             "Race Duration (s)",
-            "Arm Cycles Detected",
-            "Estimated Total Strokes",
-            "Average Tempo (SPM)",
+            *stroke_rows,
             "Final Tempo (SPM)",
             "Tracking Arm",
         ]
@@ -524,9 +634,7 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
             round(clock_origin, 2),
             round(race_finish_time, 2)    if race_finish_time    is not None else "Not detected",
             round(race_duration, 2),
-            arm_cycle_count,
-            arm_cycle_count * 2,
-            round(avg_tempo, 1),
+            *stroke_vals,
             round(current_stroke_rate, 1),
             "both",
         ]
@@ -551,8 +659,10 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
         'race_start_time':         clock_origin,
         'race_finish_time':        race_finish_time,
         'race_duration_s':         round(race_duration, 2),
-        'arm_cycle_count':         arm_cycle_count,
-        'estimated_total_strokes': arm_cycle_count * 2,
+        'arm_cycle_count':         stroke_count if individual_mode else arm_cycle_count,
+        'estimated_total_strokes': total_strokes,
+        'stroke_count':            stroke_count,
+        'breakout_time':           breakout_time,
         'average_tempo_spm':       round(avg_tempo, 1),
         'final_tempo_spm':         round(current_stroke_rate, 1),
         'tracking_arm':            'both',
@@ -568,23 +678,25 @@ def analyze_swim_video(input_video_path, output_video_path, config=None):
 #  check progress from the Cursor iOS app or any file viewer.                 #
 # ─────────────────────────────────────────────────────────────────────────── #
 if __name__ == "__main__":
-    INPUT_VIDEO = "my_race.mp4"
-    BASE_NAME   = "analyzed_race_output"
-    EXT         = ".mp4"
+    import argparse
 
-    # Each entry loosens one constraint at a time.
-    # Attempt 1 uses the tightest (most accurate) settings.
-    # Later attempts widen the finish window if needed.
-    RETRY_CONFIGS = [
-        # 1 — baseline settings
-        {'min_race_duration': 44.0, 'finish_velocity_threshold': 0.015, 'finish_still_min_frames': 8},
-        # 2 — slightly shorter guard + more lenient velocity
-        {'min_race_duration': 40.0, 'finish_velocity_threshold': 0.020, 'finish_still_min_frames': 8},
-        # 3 — allow camera to slow gradually after touch
-        {'min_race_duration': 38.0, 'finish_velocity_threshold': 0.025, 'finish_still_min_frames': 6},
-        # 4 — most lenient; catches any sustained slowdown after the race
-        {'min_race_duration': 35.0, 'finish_velocity_threshold': 0.035, 'finish_still_min_frames': 5},
-    ]
+    parser = argparse.ArgumentParser(description="Swim race video analyzer")
+    parser.add_argument(
+        '--profile',
+        default='100_free',
+        choices=list(RACE_PROFILES.keys()),
+        help='Race preset: 100_free (side pan) or 25_free (front view 25 m)',
+    )
+    args = parser.parse_args()
+
+    profile       = RACE_PROFILES[args.profile]
+    INPUT_VIDEO   = profile['input_video']
+    BASE_NAME     = profile['output_base']
+    RETRY_CONFIGS = profile['retry_configs']
+    PROFILE_CFG   = profile.get('config', {})
+    EXT           = ".mp4"
+
+    print(f"Profile: {args.profile}  →  {INPUT_VIDEO}")
 
     # Find the next free version slot (increments across all runs, not just this session)
     def _next_version():
@@ -608,7 +720,8 @@ if __name__ == "__main__":
         print(f"  Output → {output_path}")
         print(f"{'━' * 52}")
 
-        result = analyze_swim_video(INPUT_VIDEO, output_path, cfg_override)
+        merged_cfg = {**PROFILE_CFG, **cfg_override}
+        result = analyze_swim_video(INPUT_VIDEO, output_path, merged_cfg)
         final_result  = result
         final_attempt = attempt
 
@@ -620,6 +733,8 @@ if __name__ == "__main__":
 
         # Write status file after every attempt so iOS / remote monitoring works
         status = {
+            'profile':            args.profile,
+            'input_video':        INPUT_VIDEO,
             'status':             'success' if (start_ok and finish_ok) else 'partial' if (start_ok or finish_ok) else 'failed',
             'attempt':            attempt,
             'total_attempts':     len(RETRY_CONFIGS),
